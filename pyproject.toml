@@ -1,7 +1,7 @@
 [project]
     name = "financial-csv-tool"
     version = "0.1.0"
-    description = "General-purpose transformer for financial CSV statements"
+    description = "General-purpose CSV transformer with financial operations"
     requires-python = ">=3.12"
     dependencies = []
 

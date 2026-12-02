@@ -1,104 +1,79 @@
-# financial_csv_tool.py
+# Financial CSV Tool
 
-[`financial_csv_tool.py`](financial_csv_tool/scripts/financial_csv_tool.py) reshapes transaction records and financial CSV statements from banks, credit cards, and vendors. Every transformation is supplied through command-line options.
+[`financial_csv_tool.py`](financial-csv-tool/scripts/financial_csv_tool.py) reshapes
+CSV files, including transaction records and statements from banks, credit cards,
+and vendors. Every transformation is supplied through command-line options.
+
+- Skip report headers and footers to keep the data rows.
+- Rename, split, join, fill, keep, or drop columns.
+- Select rows by position, exact values, or dates.
+- Summarize rows by group or expand amounts into debit and credit lines.
+- Match a template header and require values in selected columns.
 
 ## Usage
+
+Run with Python 3.12 or later. [Install uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```sh
 uv run financial_csv_tool.py INPUT [flags]
 ```
 
-Pass a CSV file path as `INPUT`. Without `-o`, the transformed rows are written to `<input stem>.transformed.csv` next to the input; pass `-o OUTPUT` to choose the path.
+Pass a CSV file path as `INPUT`. Use `-o FILE` to name the output. By default,
+the tool writes `<input stem>.transformed.csv` beside the source.
 
-Common operations:
-
-- trim metadata around useful figures
-- rename, split, coalesce, concatenate, keep, or drop columns
-- filter rows by exact field values or dates
-- reduce related rows with grouping or expand rows into conditional debit/credit lines
-- adopt a template header and require populated output columns
-
-Run `uv run financial_csv_tool.py --help` for the complete option reference.
-
-Grouping and expansion are complementary: `--group-by` chooses the key used to reduce rows, while `--expand-by` chooses the field used to select expansion rules. Without `--expand-by`, every `--expand` rule applies to every row.
-
-## Examples
-
-Split a signed amount into separate deposit and withdrawal columns (split by sign):
+Try skipping the first two lines and the footer of `wrapped_statement.csv`.
 
 ```sh
-uv run financial_csv_tool.py statement.csv --split from=Amount to=Deposit,Withdrawal by=sign
+uv run financial_csv_tool.py financial-csv-tool/evals/fixtures/wrapped_statement.csv --skip-lines-start 2 --skip-lines-end 1 -o statement.csv
 ```
 
-Split one column on a delimiter and format each output (split by delimiter):
+Run `uv run financial_csv_tool.py --help` for all options.
+
+## Select rows and columns
+
+Keep rows 1 through 3, then filter for `Status=Active`. Write columns 1 and 3
+to `active.csv`.
+
+```sh
+uv run financial_csv_tool.py items.csv --rows 1-3 --where "Status=Active" --keep 1,3 -o active.csv
+```
+
+Column positions refer to the final header, including a `--template` header.
+Exact column names take precedence. Use separate flags to mix names and
+positions, such as `--drop Notes --drop 3`.
+
+## Transform columns
+
+Split `Name` at a space and format the new `First` and `Last` columns.
 
 ```sh
 uv run financial_csv_tool.py contacts.csv --split from=Name to=First,Last delim=" " format=First:title,Last:upper
 ```
 
-Rename, reformat a date, and keep only the columns an importer needs (column-wise):
+## Group and expand rows
+
+- `--group-by` chooses the column whose values group rows. Use `--group` to
+  summarize numbers in each group.
+- `--expand-by` chooses the column whose values select `--expand` rules.
+  Omit `--expand-by` to apply every rule to every row.
+
+Sum `Value` by `Category` and keep one row per group.
 
 ```sh
-uv run financial_csv_tool.py statement.csv --rename "Txn Date=Date" --date "Posting Date=Date" --keep "Posting Date" --keep Description --keep Amount
+uv run financial_csv_tool.py items.csv --group-by Category --group "Total=Value" --group-collapse
 ```
 
-Concatenate columns into one and fill a field from the first non-blank source (column-wise):
+Turn rows with `Type=Charge` into debit and credit lines.
 
 ```sh
-uv run financial_csv_tool.py statement.csv --concat "Memo=Description,Reference" --coalesce "Party=Payee,literal:Unknown"
+uv run financial_csv_tool.py activity.csv --expand-by Type --expand "Charge=Amount=Expense:debit" --expand "Charge=Amount=Payable:credit"
 ```
 
-Set separators per concatenated field; unspecified fields use a space:
+## Agent skills
 
-```sh
-uv run financial_csv_tool.py statement.csv --concat "Signed Amount=Sign,Magnitude" --concat "Memo=Date,Description" --concat-sep "Signed Amount="
-```
+Install the [`financial-csv-tool` folder](financial-csv-tool/) in your agent's
+skills directory. Give the agent the CSV path, desired output layout, and
+relevant filters or grouping rules. The skill documents
+[transform order and reconciliation](financial-csv-tool/SKILL.md).
 
-Filter rows to a date range (row-wise):
-
-```sh
-uv run financial_csv_tool.py statement.csv --date-range-field Date --date-range-from 2025-01-01 --date-range-to 2025-03-31
-```
-
-Filter rows by an exact field value (row-wise):
-
-```sh
-uv run financial_csv_tool.py statement.csv --where "Type=Payment"
-```
-
-Group rows by a key and sum a column, collapsing each group to one row:
-
-```sh
-uv run financial_csv_tool.py line_items.csv --group-by Category --group "Total=Amount" --group-collapse
-```
-
-Expand each transaction into balanced debit and credit rows (row-wise):
-
-```sh
-uv run financial_csv_tool.py charges.csv --expand "Amount=Advertising:debit" --expand "Amount=Chequing:credit" --expand-negative-reverses
-```
-
-Select expansion rules from a row field:
-
-```sh
-uv run financial_csv_tool.py activity.csv \
-  --map "Entry Type=Type" "Charge=Journal Entry" "Payment=Bank Entry" \
-  --expand-by Type \
-  --expand "Charge=Amount=Expense:debit" \
-  --expand "Charge=Amount=Payable:credit" \
-  --expand "Payment=Amount=Payable:debit" \
-  --expand "Payment=Amount=Bank:credit"
-```
-
-Transformations always follow the processing order documented in the bundled [skill instructions](./financial_csv_tool/SKILL.md), regardless of option order.
-
-## Dependencies
-
-- [Python 3.12 or later](https://docs.python.org/3.12/)
-- [uv](https://docs.astral.sh/uv/)
-
-The script contains PEP 723 metadata, so `uv run` can resolve its dependency without a separate installation step.
-
-## Agentic Skills
-
-The self-contained [`financial_csv_tool` skill](./financial_csv_tool/) can be installed as an Agentic Skill to give compatible agents its processing order, usage constraints, and reconciliation requirements.
+[Project source on GitHub](https://github.com/sammdu/financial-csv-tool).

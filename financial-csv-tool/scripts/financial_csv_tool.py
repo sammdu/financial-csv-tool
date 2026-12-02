@@ -2,12 +2,15 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Vendor-agnostic financial CSV transformer; all context belongs in command-line flags."""
+"""Transform CSVs through command-line options, including financial amounts and entries."""
+
 import argparse
 import csv
 import sys
 from contextlib import nullcontext
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from io import StringIO
 from pathlib import Path
 
 
@@ -23,8 +26,37 @@ def csv_items(value):
         exit_with_error(f"invalid comma-separated value {value!r}: {error}")
 
 
-def parse_options(values, allowed, required=()):
-    pairs = [Field.pair(value) for value in values]
+def parse_positions(value, count, option):
+    for segment in value.split(","):
+        first, separator, last = segment.partition("-")
+        try:
+            start = int(first)
+            end = int(last) if separator else start
+        except ValueError:
+            exit_with_error(f"invalid {option} selector {value!r}")
+        if not 1 <= start <= end <= count:
+            exit_with_error(f"{option} range {segment.strip()!r} is invalid for {count} available positions")
+        yield from range(start - 1, end)
+
+
+def select_columns(values, headers, available, option):
+    columns = []
+    for value in values:
+        if value in available:
+            columns.append(value)
+        else:
+            columns.extend(headers[index] for index in parse_positions(value, len(headers), option))
+    return columns
+
+
+def parse_options(values, allowed, required=(), preserve_space=()):
+    pairs = []
+    for value in values:
+        key, text = Field.pair(value, empty=True)
+        text = text if key in preserve_space else text.strip()
+        if not text:
+            exit_with_error(f"expected non-empty KEY=VALUE, got {value!r}")
+        pairs.append((key, text))
     duplicates = [key for key, _ in pairs if sum(name == key for name, _ in pairs) > 1]
     unknown = [key for key, _ in pairs if key not in allowed]
     missing = [key for key in required if key not in dict(pairs)]
@@ -62,14 +94,16 @@ class Field:
     def number(self):
         text = self.value.strip().lstrip("=").replace(",", "").replace('"', "")
         if not text:
-            return 0.0
+            return Decimal(0)
         parenthesized = text.startswith("(") and text.endswith(")")
         text = text.removeprefix("(").removesuffix(")").translate(str.maketrans("", "", "$€£¥"))
         try:
-            parsed = float(text)
-            return -parsed if parenthesized else parsed
-        except ValueError:
+            amount = Decimal(text)
+        except InvalidOperation:
             exit_with_error(f"non-numeric value {self.value!r}")
+        if not amount.is_finite():
+            exit_with_error(f"non-finite amount {self.value!r}")
+        return amount.copy_negate() if parenthesized else amount
 
     def split_by_sign(self):
         text = self.value.strip()
@@ -101,8 +135,10 @@ class Statement:
 
     @classmethod
     def load(cls, source, encoding):
-        text = sys.stdin.read() if str(source) == "-" else Path(source).read_text(encoding=encoding)
-        return cls(text)
+        if str(source) == "-":
+            return cls(sys.stdin.read())
+        with Path(source).open(encoding=encoding, newline="") as file:
+            return cls(file.read())
 
     @staticmethod
     def dialect_for(lines, delimiter):
@@ -113,15 +149,16 @@ class Statement:
             Dialect.delimiter = "\t" if delimiter in ("tab", r"\t") else delimiter
             return Dialect
         try:
-            return csv.Sniffer().sniff("\n".join(lines[:25]), delimiters=",;\t|")
+            return csv.Sniffer().sniff("".join(lines[:25]), delimiters=",;\t|")
         except csv.Error:
             return csv.excel
 
     def parse(self, delimiter=",", skip_start=0, skip_end=0, strip=True):
-        lines = self.text.splitlines()
+        lines = list(StringIO(self.text, newline=""))
         lines = lines[skip_start : len(lines) - skip_end]
         dialect, headers, rows = self.dialect_for(lines, delimiter), None, []
-        for index, raw in enumerate(csv.reader(lines, dialect), 1 + skip_start):
+        reader = csv.reader(lines, dialect)
+        for raw in reader:
             if not any(cell.strip() for cell in raw):
                 continue
             if headers is None:
@@ -130,9 +167,11 @@ class Statement:
                     exit_with_error("duplicate headers after trimming")
                 continue
             if any(cell.strip() for cell in raw[len(headers) :]):
-                exit_with_error(f"row {index} has more cells than headers")
-            row = {header: (raw[i] if i < len(raw) else "") for i, header in enumerate(headers)}
-            rows.append({header: value.strip() if strip else value for header, value in row.items()})
+                exit_with_error(f"line {reader.line_num + skip_start} has more cells than headers")
+            cells = raw[:len(headers)] + [""] * (len(headers) - len(raw))
+            if strip:
+                cells = [value.strip() for value in cells]
+            rows.append(dict(zip(headers, cells)))
         if headers is None:
             exit_with_error("input has no rows after --skip-lines-start/--skip-lines-end")
         return Table(headers, rows, dialect)
@@ -166,12 +205,16 @@ class Table:
 
     def rename(self, old, new):
         self.require(old, "rename")
+        if old == new:
+            return
+        if new in self.headers:
+            exit_with_error(f"rename destination already exists: {new}")
         self.headers = [new if header == old else header for header in self.headers]
         for row in self.rows:
             row[new] = row.pop(old)
 
     def split(self, values, strip):
-        spec = parse_options(values, {"from", "to", "delim", "by", "format"}, {"from", "to"})
+        spec = parse_options(values, {"from", "to", "delim", "by", "format"}, ("from", "to"), ("delim",))
         source, targets = spec["from"], csv_items(spec["to"])
         formats = parse_options([item.replace(":", "=", 1) for item in csv_items(spec.get("format", ""))], targets)
         unknown = [name for name in formats.values() if name not in Field.FORMATTERS]
@@ -252,7 +295,7 @@ class Table:
                 value = reduce([sum(Field(row[column]).number() for column in sources) for row in rows])
                 values[target] = str(value) if group_type == "count" else f"{value:.2f}"
             if collapse:
-                output.append({**rows[0], **values})
+                output.append(rows[0] | values)
                 continue
             for index, row in enumerate(rows):
                 row.update({target: value if index == 0 else "" for target, value in values.items()})
@@ -300,14 +343,7 @@ class Table:
             first = not group_by or row[group_by] != previous
             for name, line_debit, line_credit in lines:
                 base = row if first else {c: (row.get(c, "") if c in shared else "") for c in self.headers}
-                output.append(
-                    {
-                        **base,
-                        account: name,
-                        debit: line_debit,
-                        credit: line_credit,
-                    }
-                )
+                output.append(base | {account: name, debit: line_debit, credit: line_credit})
                 first = False
             if lines:
                 previous = row.get(group_by)
@@ -318,6 +354,9 @@ class Table:
             exit_with_error("--group requires --group-by")
         if args.group_collapse and not args.group_by:
             exit_with_error("--group-collapse requires --group-by")
+        if args.rows:
+            selected = {index for value in args.rows for index in parse_positions(value, len(self.rows), "--rows")}
+            self.rows = [row for index, row in enumerate(self.rows) if index in selected]
         self.filter_values([Field.pair(value) for value in args.where])
         if args.group_by:
             specs = [(target, csv_items(sources)) for target, sources in map(Field.pair, args.group)]
@@ -363,13 +402,13 @@ class Table:
                 exit_with_error("--template is missing expand output column(s): " + ", ".join(unknown))
             self.assemble(args.expand, columns, args.expand_negative_reverses, group_by, expand_by)
 
-        available = set(self.headers) | set(template_headers)
-        missing = [column for column in args.drop + args.keep + args.require if column not in available]
-        if missing:
-            exit_with_error(f"missing column(s): {', '.join(dict.fromkeys(missing))}")
         output_headers = template_headers or self.headers
-        columns = args.keep or [header for header in output_headers if header not in set(args.drop)]
-        blank_counts = {column: sum(not row.get(column, "").strip() for row in self.rows) for column in args.require}
+        available = set(self.headers).union(template_headers)
+        keep = select_columns(args.keep, output_headers, available, "--keep")
+        drop = set(select_columns(args.drop, output_headers, available, "--drop"))
+        required = select_columns(args.require, output_headers, available, "--require")
+        columns = keep or [header for header in output_headers if header not in drop]
+        blank_counts = {column: sum(not row.get(column, "").strip() for row in self.rows) for column in required}
         failed = {column: count for column, count in blank_counts.items() if count}
         if failed:
             exit_with_error(
@@ -384,7 +423,13 @@ class Table:
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="Reshape transaction CSVs with composable row and column transforms.")
+    parser = argparse.ArgumentParser(
+        description="Transform CSV rows and columns, including financial amounts and entries.",
+        epilog=(
+            "Positions start at 1 and accept comma-separated numbers or inclusive ranges. "
+            "Column positions use the template or transformed header. Exact column names take precedence."
+        ),
+    )
     repeat = {"action": "append", "default": []}
     parser.add_argument("input", type=Path, nargs="?", default=Path("-"))
     parser.add_argument("-o", "--output", type=Path)
@@ -395,6 +440,7 @@ def build_parser():
     parser.add_argument("--skip-lines-end", type=int, default=0)
     parser.add_argument("--strip-cells", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--strip-derived", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--rows", metavar="POSITIONS", help="Select parsed records before --where. Repeat to add records.", **repeat)
     parser.add_argument("--where", metavar="COL=VALUE", help="Keep exact matches; repeat for AND conditions.", **repeat)
     parser.add_argument("--rename", metavar="OLD=NEW", **repeat)
     parser.add_argument("--split", nargs="+", metavar="KEY=VALUE", help="Split: from=COL to=OUT1,OUT2 [delim=SEP|by=sign] [format=OUT:FORMAT,...].", **repeat)
@@ -416,8 +462,10 @@ def build_parser():
     parser.add_argument("--expand", metavar="AMOUNT_COL[,COL...]=ACCOUNT:debit|credit", **repeat)
     parser.add_argument("--expand-columns", default="Account,Debit,Credit", metavar="ACCOUNT,DEBIT,CREDIT[,OTHER...]")
     parser.add_argument("--expand-negative-reverses", action="store_true")
-    for flag in ("drop", "keep", "require"):
-        parser.add_argument(f"--{flag}", **repeat)
+    column_selector = "NAME|POSITIONS"
+    parser.add_argument("--drop", metavar=column_selector, help="Omit selected columns.", **repeat)
+    parser.add_argument("--keep", metavar=column_selector, help="Output columns in selector order.", **repeat)
+    parser.add_argument("--require", metavar=column_selector, help="Require populated columns.", **repeat)
     return parser
 
 
